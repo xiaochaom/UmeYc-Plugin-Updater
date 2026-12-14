@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 from contextlib import suppress
 from http.client import HTTPException
 import json
@@ -53,6 +54,13 @@ def installed_plugins(root):
     return result
 
 
+def auto_watch_plugins(plugins, watches):
+    names = Counter(plugin["name"] for plugin in plugins)
+    return {plugin["name"]: {"repo": repository_from_url(plugin["repository"])} for plugin in plugins
+            if plugin["name"] not in watches and names[plugin["name"]] == 1
+            and plugin["repository"] and version_key(plugin["version"]) is not None}
+
+
 def install_type(candidate, plugins, root, expected_name=None, expected_tag=None):
     matches = [plugin for plugin in plugins if plugin["name"] == candidate["name"]]
     existing = matches[0] if len(matches) == 1 else None
@@ -95,6 +103,7 @@ class Plugin:
                          "check_manual": False, "anonymous_quota": None}
         if self.settings_path.exists():
             self.settings.update(read_manifest(self.settings_path, limit=32 * 1024**2))
+        self.account_retry = (None, 0)
         self.check_lock = asyncio.Lock()
         self.download_lock = asyncio.Lock()
         self.phone_lock = asyncio.Lock()
@@ -138,11 +147,15 @@ class Plugin:
             except asyncio.TimeoutError:
                 pass
 
-    def _anonymous_retry_at(self):
-        return anonymous_retry_at(self.settings["anonymous_quota"], time.time())
+    def _check_retry_at(self, token):
+        now = time.time()
+        if not token:
+            return anonymous_retry_at(self.settings["anonymous_quota"], now)
+        limited_token, retry_at = self.account_retry
+        return retry_at if token == limited_token and retry_at > now else 0
 
     def _scheduled_check_due(self):
-        if not self.settings["watches"] or (self._anonymous_retry_at() and not self.github.token()):
+        if not self.settings["watches"] or self._check_retry_at(self.github.token()):
             return False
         if self.settings["check_queue"] is not None:
             return self.settings["check_manual"] or self.settings["daily"]
@@ -152,7 +165,8 @@ class Plugin:
         plugins = installed_plugins(self.plugin_dir)
         installed = {plugin["name"]: plugin["version"] for plugin in plugins}
         watches = []
-        for name, source in self.settings["watches"].items():
+        sources = self.settings["watches"]
+        for name, source in sources.items():
             release = source.get("release")
             version = installed.get(name)
             watches.append({"name": name, "repo": source["repo"], "version": version,
@@ -161,7 +175,7 @@ class Plugin:
         return {"daily": self.settings["daily"], "last_checked": self.settings["last_checked"],
                 "installed": plugins, "watches": watches, "github": github,
                 "check_pending": len(self.settings["check_queue"] or []),
-                "check_retry_at": 0 if github["connected"] else self._anonymous_retry_at(),
+                "check_retry_at": self._check_retry_at(self.github.token() if github["connected"] else None),
                 "check_auto_resume": self.settings["check_manual"] or self.settings["daily"]}
 
     async def start_github_login(self):
@@ -181,6 +195,7 @@ class Plugin:
             self.github.sign_out()
         except OSError:
             return {"status": "error"}
+        self.account_retry = (None, 0)
         return {"status": "signed_out"}
 
     async def set_daily(self, enabled):
@@ -194,14 +209,36 @@ class Plugin:
         if name not in {plugin["name"] for plugin in installed_plugins(self.plugin_dir)}:
             raise ValueError(message("请选择已安装插件", "Select an installed plugin."))
         watches = self.settings["watches"]
-        if name not in watches and len(watches) >= MAX_WATCHES:
-            raise ValueError(message(f"最多监听 {MAX_WATCHES} 个插件", f"You can watch up to {MAX_WATCHES} plugins."))
         if watches.get(name, {}).get("repo") != repo:
-            queue = self.settings["check_queue"]
-            self._save(watches={**watches, name: {"repo": repo}},
-                       check_queue=[*queue, name] if queue is not None and name not in queue else queue)
+            self._save_watches({name: {"repo": repo}})
         self.wake.set()
         return await self.state()
+
+    async def scan_watch_candidates(self):
+        return [{"name": name, **source} for name, source in
+                auto_watch_plugins(installed_plugins(self.plugin_dir), self.settings["watches"]).items()]
+
+    @localized
+    async def watch_selected(self, names, language="zh"):
+        if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+            raise ValueError(message("请选择要添加的插件", "Select plugins to watch."))
+        selected = set(names)
+        additions = {item["name"]: {"repo": item["repo"]} for item in await self.scan_watch_candidates()
+                     if item["name"] in selected}
+        if additions:
+            self._save_watches(additions)
+            self.wake.set()
+        return await self.state()
+
+    def _save_watches(self, changes):
+        watches = self.settings["watches"]
+        updated = {**watches, **changes}
+        if len(updated) > max(MAX_WATCHES, len(watches)):
+            raise ValueError(message(f"最多监听 {MAX_WATCHES} 个插件", f"You can watch up to {MAX_WATCHES} plugins."))
+        queue = self.settings["check_queue"]
+        if queue is not None:
+            queue = [*queue, *(name for name in changes if name not in queue)]
+        self._save(watches=updated, check_queue=queue)
 
     async def unwatch(self, name):
         watches = {key: value for key, value in self.settings["watches"].items() if key != name}
@@ -212,6 +249,15 @@ class Plugin:
             changes.update(last_checked=time.time() if watches else 0, check_manual=False)
         self._save(**changes)
         return await self.state()
+
+    @localized
+    async def unwatch_unavailable(self, name, repo, language="zh"):
+        watch = self.settings["watches"].get(name)
+        if watch is None:
+            return await self.state()
+        if watch["repo"] != repo or (watch.get("release") or {}).get("error") != "releaseRepositoryUnavailable":
+            raise ValueError(message("仓库状态已变化，请刷新列表后重试。", "The repository status changed. Refresh the list and try again."))
+        return await self.unwatch(name)
 
     async def check(self):
         checked = await self._check(False)
@@ -250,33 +296,44 @@ class Plugin:
             for target, source in targets.items():
                 repo = source["repo"]
                 rate_limit = {}
-                if not token:
+                if token:
+                    if self._check_retry_at(token):
+                        break
+                else:
                     if not quota["remaining"] or anonymous_retry_at(quota, time.time()):
                         break
                     quota["remaining"] -= 1
+                    if not quota["remaining"]:
+                        rate_limit["last_request"] = True
                 try:
-                    if token:
-                        release = await asyncio.to_thread(latest_release, repo, target, token=token)
-                    else:
-                        release = await asyncio.to_thread(latest_release, repo, target, rate_limit=rate_limit)
+                    auth = {"token": token} if token else {}
+                    release = await asyncio.to_thread(latest_release, repo, target, rate_limit=rate_limit, **auth)
                 except (TimeoutError, socket.timeout):
                     release = {"error": "releaseTimeout"}
                 except ssl.SSLError:
                     release = {"error": "releaseTlsError"}
                 except (OSError, HTTPException, ValueError, KeyError, TypeError):
                     release = {"error": "releaseNetworkError"}
-                if not token:
-                    remaining = rate_limit.get("remaining")
-                    reset_at = rate_limit.get("reset_at")
+                remaining = rate_limit.get("remaining")
+                reset_at = rate_limit.get("reset_at")
+                rate_limited = release.get("error") == "releaseRateLimit"
+                retry_after = rate_limit.get("retry_after")
+                now = time.time()
+                if token:
+                    if remaining == 0 or rate_limited:
+                        primary_reset = reset_at + 1 if remaining == 0 and reset_at and reset_at >= now else 0
+                        secondary_retry = now + max(1, retry_after) if retry_after is not None else 0
+                        self.account_retry = (token, max(primary_reset, secondary_retry) or now + 60)
+                else:
+                    quota["remaining"] -= rate_limit.get("extra_requests", 0)
                     if remaining is not None:
                         quota["remaining"] = min(quota["remaining"], remaining)
-                    if reset_at and reset_at >= time.time():
+                    if reset_at and reset_at >= now:
                         quota["reset_at"] = reset_at + 1
-                    if release.get("error") == "releaseRateLimit":
-                        retry_after = rate_limit.get("retry_after")
-                        if retry_after is not None or remaining != 0:
-                            quota["retry_at"] = time.time() + max(1, retry_after if retry_after is not None else 60)
-                        break
+                    if rate_limited and (retry_after is not None or remaining != 0):
+                        quota["retry_at"] = now + max(1, retry_after if retry_after is not None else 60)
+                if rate_limited:
+                    break
                 results[target] = {**source, "release": release}
             watches = self.settings["watches"]
             retained = {target: result for target, result in results.items() if watches.get(target) is targets[target]}

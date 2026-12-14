@@ -1,15 +1,16 @@
-import { DialogButton, DropdownItem, Focusable, ModalRoot, TextField } from '@decky/ui';
+import { DialogButton, DialogCheckbox, DropdownItem, Focusable, ModalRoot, TextField } from '@decky/ui';
 import type { ModalRootProps } from '@decky/ui';
 import type { ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 import qrcode from 'qrcode-generator';
 import {
   cancelGitHubLogin, checkPlugin, errorText, pollGitHubLogin, pollPhone, prepareInstall, prepareUpdate, requestInstall,
-  startGitHubLogin, startPhone, stopPhone, unwatchPlugin, watchPlugin,
+  scanWatchCandidates, startGitHubLogin, startPhone, stopPhone, unwatchPlugin, unwatchUnavailablePlugin, watchPlugin, watchSelectedPlugins,
 } from './api';
 import type { Candidate, PhoneMode, State, Watch } from './api';
 import { assetError, checkProgress, copy, releaseError } from './i18n';
 import { showPackageFailure, showUpdateNotifications } from './notifications';
+import { useCheckRetryAt } from './useCheckRetryAt';
 
 const layout = { display: 'flex', gap: 10, marginTop: 12 };
 
@@ -160,28 +161,57 @@ export function WatchDialog({ installed, existing, closeModal, onSave }: ModalRo
   const [name, setName] = useState(existing?.name ?? '');
   const [url, setUrl] = useState(existing ? `https://github.com/${existing.repo}` : '');
   const [scan, setScan] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'scan' | 'save'>();
+  const [candidates, setCandidates] = useState<Awaited<ReturnType<typeof scanWatchCandidates>>>();
+  const [selected, setSelected] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [receive] = useState(() => (value: string) => { setUrl(value); setScan(false); });
-  const save = async () => {
-    setBusy(true);
+  const busy = Boolean(operation);
+  const run = async (kind: NonNullable<typeof operation>, action: () => Promise<void>) => {
+    setOperation(kind);
     setError('');
     try {
-      await watchPlugin(name, url);
-      closeModal?.();
-      onSave();
+      await action();
     } catch (cause) {
       setError(errorText(cause));
     } finally {
-      setBusy(false);
+      setOperation(undefined);
     }
   };
-  return (
-    <Dialog title={existing ? text.editWatch : text.addWatch} closeModal={closeModal} busy={busy} actions={
-      <DialogButton disabled={!name || !url.trim() || busy || scan} onClick={() => void save()}>
-        {busy ? text.saving : text.save}
+  const findCandidates = () => run('scan', async () => {
+    const results = await scanWatchCandidates();
+    setSelected(results.map(({ name }) => name));
+    setCandidates(results);
+  });
+  const save = (action: () => Promise<State>) => run('save', async () => {
+    await action();
+    closeModal?.();
+    onSave();
+  });
+  if (candidates?.length) return (
+    <Dialog title={text.addWatch} closeModal={closeModal} busy={busy} error={error} actions={
+      <DialogButton disabled={!selected.length || busy} onClick={() => void save(() => watchSelectedPlugins(selected))}>
+        {busy ? text.saving : `${text.confirmAdd} (${selected.length})`}
       </DialogButton>
     }>
+      <Focusable flow-children="column" style={{ maxHeight: '42vh', overflowY: 'auto' }}>
+        {candidates.map(({ name, repo }) => <DialogCheckbox key={name} label={name} description={repo}
+          checked={selected.includes(name)} controlled disabled={busy} onChange={(checked) => {
+            setSelected((current) => checked ? [...current, name] : current.filter((item) => item !== name));
+          }} />)}
+      </Focusable>
+    </Dialog>
+  );
+  return (
+    <Dialog title={existing ? text.editWatch : text.addWatch} closeModal={closeModal} busy={busy} error={error} actions={
+      <DialogButton disabled={!name || !url.trim() || busy || scan} onClick={() => void save(() => watchPlugin(name, url))}>
+        {operation === 'save' ? text.saving : text.save}
+      </DialogButton>
+    }>
+      {!existing && <DialogButton disabled={busy || scan} onClick={() => void findCandidates()}>
+        {operation === 'scan' ? text.checking : text.scanWatches}
+      </DialogButton>}
+      {candidates?.length === 0 && <p role="status">{text.noWatchCandidates}</p>}
       <DropdownItem label={text.localPlugin} strDefaultLabel={text.choosePlugin} selectedOption={name}
         disabled={Boolean(existing) || busy || scan} rgOptions={installed.map((plugin) => ({ label: plugin.name, data: plugin.name }))}
         onChange={({ data }) => {
@@ -195,7 +225,6 @@ export function WatchDialog({ installed, existing, closeModal, onSave }: ModalRo
         {scan ? text.manualInput : text.scanRepo}
       </DialogButton>
       {scan && <PhoneInput mode="repository" receive={receive} />}
-      {error && <p role="alert">{error}</p>}
     </Dialog>
   );
 }
@@ -250,17 +279,21 @@ export function InstallDialog({ closeModal }: ModalRootProps) {
   );
 }
 
-export function WatchDetailsDialog({ initialItem, onChange, onEdit, closeModal }: ModalRootProps & {
-  initialItem: Watch; onChange: (state: State) => void; onEdit: () => void;
+export function WatchDetailsDialog({ initialItem, initialRetryAt, onChange, onEdit, closeModal }: ModalRootProps & {
+  initialItem: Watch; initialRetryAt: number; onChange: (state: State) => void; onEdit: () => void;
 }) {
   const text = copy();
   const [item, setItem] = useState(initialItem);
+  const [checkRetryAt, setCheckRetryAt] = useState(initialRetryAt);
+  const retryAt = useCheckRetryAt(checkRetryAt);
   const [operation, setOperation] = useState<'check' | 'update' | 'remove'>();
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [error, setError] = useState('');
   const [privileged, setPrivileged] = useState<Candidate>();
   const busy = Boolean(operation);
   const release = item.release && !('error' in item.release) ? item.release : null;
+  const checkFailure = item.release && 'error' in item.release ? item.release : null;
+  const repositoryUnavailable = checkFailure?.error === 'releaseRepositoryUnavailable';
   const canUpdate = item.status === 'update' && Boolean(release?.asset);
   const run = async (kind: NonNullable<typeof operation>, action: () => Promise<void>) => {
     setOperation(kind);
@@ -278,7 +311,7 @@ export function WatchDetailsDialog({ initialItem, onChange, onEdit, closeModal }
     const state = await checkPlugin(item.name);
     void showUpdateNotifications();
     onChange(state);
-    if (!state.checked_names?.length && state.check_retry_at) setError(checkProgress(0, state.check_retry_at, false));
+    setCheckRetryAt(state.check_retry_at);
     const checked = state.watches.find((watch) => watch.name === item.name);
     if (checked) setItem(checked);
     else closeModal?.();
@@ -302,7 +335,7 @@ export function WatchDetailsDialog({ initialItem, onChange, onEdit, closeModal }
     }
   });
   const remove = () => run('remove', async () => {
-    onChange(await unwatchPlugin(item.name));
+    onChange(await (repositoryUnavailable ? unwatchUnavailablePlugin(item.name, item.repo) : unwatchPlugin(item.name)));
     closeModal?.();
   });
 
@@ -311,7 +344,7 @@ export function WatchDetailsDialog({ initialItem, onChange, onEdit, closeModal }
       <DialogButton disabled={busy} onClick={() => void remove()}>{text.confirmRemove}</DialogButton>
       <DialogButton disabled={busy} onClick={() => { setConfirmRemove(false); setError(''); }}>{text.cancel}</DialogButton>
     </> : <>
-      <DialogButton disabled={busy} onClick={() => void checkUpdate()}>
+      <DialogButton disabled={busy || retryAt > 0} onClick={() => void checkUpdate()}>
         {operation === 'check' ? text.checking : text.checkUpdate}
       </DialogButton>
       {canUpdate && <DialogButton disabled={busy} onClick={() => void update()}>
@@ -319,10 +352,15 @@ export function WatchDetailsDialog({ initialItem, onChange, onEdit, closeModal }
       </DialogButton>}
     </>}>
       {confirmRemove ? <p>{text.removeHint}</p> : <>
+        {retryAt > 0 && <div role="status">{checkProgress(0, retryAt, false)}</div>}
         <div style={{ overflowWrap: 'anywhere' }}>{text.github}{item.repo}</div>
         <div>{text.localVersion}{item.version === null ? text.missing : item.version || text.versionUnknown}
           {release && ` · ${text.releaseVersion}${release.tag}`}</div>
-        <div role="status">{item.release && 'error' in item.release ? releaseError(item.release.error, item.release.http_status) : text[item.status]}</div>
+        <div role={checkFailure ? 'alert' : 'status'} style={{ color: checkFailure ? '#ffb4b4' : undefined }}>
+          {checkFailure ? releaseError(checkFailure.error, checkFailure.http_status) : text[item.status]}
+        </div>
+        {repositoryUnavailable &&
+          <DialogButton disabled={busy} onClick={() => void remove()}>{text.removeWatch}</DialogButton>}
         {release && ['update', 'no_asset', 'unknown'].includes(item.status) && <>
           <p>{release.title}{release.published_at ? ` · ${new Date(release.published_at).toLocaleDateString(text.locale)}` : ''}</p>
           <Focusable tabIndex={0} style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '22vh', overflowY: 'auto' }}>
@@ -333,7 +371,8 @@ export function WatchDetailsDialog({ initialItem, onChange, onEdit, closeModal }
         {privileged && <p role="alert">{text.updateRoot}</p>}
         <Focusable flow-children="row" style={layout}>
           {item.version !== null && <DialogButton disabled={busy} onClick={() => { closeModal?.(); onEdit(); }}>{text.editSource}</DialogButton>}
-          <DialogButton disabled={busy} onClick={() => { setConfirmRemove(true); setError(''); }}>{text.removeWatch}</DialogButton>
+          {!repositoryUnavailable &&
+            <DialogButton disabled={busy} onClick={() => { setConfirmRemove(true); setError(''); }}>{text.removeWatch}</DialogButton>}
         </Focusable>
       </>}
     </Dialog>

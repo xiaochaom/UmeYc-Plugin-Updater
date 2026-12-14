@@ -55,9 +55,29 @@ class ReleaseTests(TestCase):
         response.__enter__.return_value = response
         response.getheader.side_effect = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "123456"}.get
         quota = {}
-        with mock.patch("releases.open_https", return_value=response):
+        with mock.patch("releases.open_https", return_value=response) as request:
             self.assertEqual(latest_release("owner/repo", "Test", rate_limit=quota), {"error": "releaseNotFound"})
+            request.assert_called_once()
         self.assertEqual(quota, {"remaining": 0, "reset_at": 123456, "retry_after": None})
+
+    def test_release_not_found_checks_whether_the_repository_is_accessible(self):
+        for status, expected in ((200, "releaseNoStable"), (404, "releaseRepositoryUnavailable"),
+                                 (410, "releaseRepositoryUnavailable"), (503, "releaseNotFound")):
+            with self.subTest(status=status):
+                responses = []
+                for index, code in enumerate((404, status)):
+                    response = mock.MagicMock(status=code)
+                    response.__enter__.return_value = response
+                    response.getheader.side_effect = {"X-RateLimit-Remaining": str(20 - index)}.get
+                    responses.append(response)
+                quota = {}
+                with mock.patch("releases.open_https", side_effect=responses) as request:
+                    self.assertEqual(latest_release("owner/repo", "Test", rate_limit=quota), {"error": expected})
+                    self.assertEqual([call.args[0] for call in request.call_args_list], [
+                        "https://api.github.com/repos/owner/repo/releases/latest", "https://api.github.com/repos/owner/repo",
+                    ])
+                self.assertEqual(quota["remaining"], 19)
+                self.assertEqual(quota["extra_requests"], 1)
 
     def test_secondary_limit_is_distinct_from_a_forbidden_repo(self):
         response = mock.MagicMock(status=403)
@@ -436,6 +456,50 @@ class PluginTests(IsolatedAsyncioTestCase):
             backend = Plugin()
         return backend, environment
 
+    async def test_watch_scan_is_read_only_and_only_selected_eligible_plugins_are_added(self):
+        backend, _ = self.make_backend(7)
+        for index, version in enumerate(("1.0.0", "1.0.0", "nightly", "1.0.0", "1.0.0", "1.0.0")):
+            folder = backend.plugin_dir / f"Plugin-{index:03}"
+            (folder / "package.json").write_text(json.dumps({"version": version, "repository": "github:owner/auto"}))
+        (backend.plugin_dir / "Plugin-004" / "plugin.json").write_text('{"name":"Plugin-003"}')
+        await backend.watch("Plugin-000", "https://github.com/owner/manual")
+        backend._save(check_queue=["Plugin-000"], check_manual=True)
+        scan = await backend.scan_watch_candidates()
+        self.assertEqual([item["name"] for item in scan], ["Plugin-001", "Plugin-005"])
+        self.assertEqual(list(backend.settings["watches"]), ["Plugin-000"])
+
+        selected = ["Plugin-000", "Plugin-001", "Plugin-001", "Plugin-002", "Plugin-006"]
+        with mock.patch("main.MAX_WATCHES", 1):
+            with self.assertRaisesRegex(ValueError, "up to 1"):
+                await backend.watch_selected(selected, "en")
+        self.assertEqual(list(backend.settings["watches"]), ["Plugin-000"])
+
+        result = await backend.watch_selected(selected)
+        expected = {"Plugin-000": "owner/manual", "Plugin-001": "owner/auto"}
+        self.assertEqual({watch["name"]: watch["repo"] for watch in result["watches"]}, expected)
+        self.assertEqual([item["name"] for item in await backend.scan_watch_candidates()], ["Plugin-005"])
+        self.assertEqual(backend.settings["check_queue"], list(expected))
+        self.assertEqual(await backend.watch_selected(selected), result)
+
+    async def test_unwatch_unavailable_removes_only_the_still_unavailable_source(self):
+        backend, environment = self.make_backend(2)
+        for name in ("Plugin-000", "Plugin-001"):
+            await backend.watch(name, f"https://github.com/owner/{name}")
+        with mock.patch("main.latest_release", side_effect=[{"error": "releaseRepositoryUnavailable"},
+                                                            {"error": "releaseNoStable"}]):
+            await backend.check()
+        with self.assertRaisesRegex(ValueError, "status changed"):
+            await backend.unwatch_unavailable("Plugin-001", "owner/plugin-001", "en")
+        with self.assertRaisesRegex(ValueError, "status changed"):
+            await backend.unwatch_unavailable("Plugin-000", "owner/old-repo", "en")
+        backend._save(check_queue=["Plugin-000", "Plugin-001"], check_manual=True)
+        self.assertEqual((await backend.unwatch_unavailable("Plugin-000", "owner/plugin-000"))["check_pending"], 1)
+        with mock.patch.dict(os.environ, environment):
+            backend = Plugin()
+        with mock.patch("main.latest_release", return_value={"error": "releaseNoStable"}) as request:
+            self.assertEqual((await backend.check())["checked_names"], ["Plugin-001"])
+            request.assert_called_once()
+
     async def test_manual_check_resumes_after_60_across_restarts_with_daily_off(self):
         backend, environment = self.make_backend(65)
         names = [f"Plugin-{index:03}" for index in range(65)]
@@ -477,7 +541,7 @@ class PluginTests(IsolatedAsyncioTestCase):
         backend._save(last_checked=-100_000)
 
         def fetch(repo, name, token=None, rate_limit=None):
-            if rate_limit is not None:
+            if token is None:
                 rate_limit.update(remaining=0, reset_at=1060)
             return {"tag": "v1.0.0", "asset": asset(f"{name}.zip")}
 
@@ -493,7 +557,7 @@ class PluginTests(IsolatedAsyncioTestCase):
             await backend.set_daily(True)
             self.assertEqual(await backend._check(True), names[1:])
             self.assertEqual(request.call_count, 3)
-            self.assertEqual(request.call_args.kwargs, {"token": "gho_test"})
+            self.assertEqual(request.call_args.kwargs, {"token": "gho_test", "rate_limit": {}})
 
     async def test_rate_limited_plugin_stays_queued_with_cached_release(self):
         backend, _ = self.make_backend(2)
@@ -539,11 +603,40 @@ class PluginTests(IsolatedAsyncioTestCase):
                 result = await backend.check()
                 self.assertEqual(result["github"], {"available": True, "connected": True})
                 self.assertNotIn("gho_test", json.dumps(result))
-                request.assert_called_once_with("owner/test", "Test", token="gho_test")
+                request.assert_called_once_with("owner/test", "Test", token="gho_test", rate_limit={})
                 self.assertEqual(await backend.sign_out_github(), {"status": "signed_out"})
                 result = await backend.check_plugin("Test")
                 self.assertFalse(result["github"]["connected"])
                 self.assertEqual(request.call_args, mock.call("owner/test", "Test", rate_limit={}))
+
+    async def test_signed_in_rate_limit_pauses_manual_single_and_scheduled_checks(self):
+        backend, _ = self.make_backend(2)
+        names = ["Plugin-000", "Plugin-001"]
+        for name in names:
+            await backend.watch(name, f"https://github.com/owner/{name}")
+        backend.github._store("gho_test", 0)
+
+        def limited(_repo, _name, token, rate_limit):
+            self.assertEqual(token, "gho_test")
+            rate_limit.update(remaining=0, reset_at=1060)
+            return {"error": "releaseRateLimit"}
+
+        with mock.patch("main.time.time", return_value=1000) as clock, \
+                mock.patch("main.latest_release", side_effect=limited) as request:
+            paused = await backend.check()
+            self.assertEqual(paused["check_retry_at"], 1061)
+            self.assertEqual(paused["check_pending"], 2)
+            self.assertEqual((await backend.check_plugin(names[0]))["checked_names"], [])
+            self.assertEqual((await backend.check())["checked_names"], [])
+            self.assertEqual(await backend._check(True), [])
+            request.assert_called_once()
+
+            clock.return_value = 1061
+            request.side_effect = None
+            request.return_value = {"tag": "v1.0.0", "asset": asset("Test.zip")}
+            self.assertEqual((await backend.state())["check_retry_at"], 0)
+            self.assertEqual(await backend._check(True), names)
+            self.assertEqual((await backend.state())["check_pending"], 0)
 
     async def test_prepare_returns_localized_timeout_and_allows_retry(self):
         with TemporaryDirectory() as directory:

@@ -24,6 +24,8 @@ const zh = {
   locale: 'zh-CN', language: '界面语言 / Language', systemLanguage: '跟随系统', updates: '插件更新', daily: '每日检查',
   dailyOn: '已开启 · Decky 运行时每 24 小时检查，不自动安装', dailyOff: '已关闭 · 仍可手动检查',
   checkAll: '手动检查', working: '处理中…', addWatch: '添加监听插件', scanInstall: '扫码安装插件',
+  scanWatches: '一键检查可自动更新的插件', confirmAdd: '确定添加',
+  noWatchCandidates: '没有找到可自动更新且尚未监听的插件。',
   lastChecked: '上次全量检查时间：', refresh: '刷新列表', watches: '监听列表', noWatches: '还没有监听的插件。',
   noAvailablePlugins: '没有未监听的已安装插件。',
   updateAvailable: '有可用更新', notificationTitle: '插件有可用更新', close: '关闭',
@@ -51,6 +53,7 @@ const zh = {
   releaseTimeout: '连接 GitHub 超时，请检查网络或切换代理节点后重试',
   releaseTlsError: '与 GitHub 的 HTTPS 连接失败，请检查代理节点或 Deck 的日期和时间',
   releaseNotFound: '没有公开的正式 Release，或仓库不可用', releaseRateLimit: 'GitHub API 请求频率已达上限，请稍后重试',
+  releaseRepositoryUnavailable: '仓库已不存在或无法公开访问',
   releaseHttpError: 'GitHub 查询失败', releaseTooLarge: 'Release 数据过大', releaseNoStable: '没有公开的正式 Release',
   multipleZips: '有多个 ZIP，无法确认对应成品', noZip: 'Release 没有上传 Decky ZIP 成品',
   confirmRemove: '确认移除', cancel: '取消', checking: '检查中…', checkUpdate: '检查更新',
@@ -67,6 +70,8 @@ const en: Record<keyof typeof zh, string> = {
   locale: 'en', language: 'Language / 界面语言', systemLanguage: 'System default', updates: 'Plugin Updates', daily: 'Daily checks',
   dailyOn: 'On · Checks every 24 hours while Decky is running. Never installs automatically.', dailyOff: 'Off · You can still check manually.',
   checkAll: 'Check all', working: 'Working…', addWatch: 'Watch a plugin', scanInstall: 'Install via QR code',
+  scanWatches: 'Find plugins eligible for automatic updates', confirmAdd: 'Add selected',
+  noWatchCandidates: 'No unwatched plugins eligible for automatic updates found.',
   lastChecked: 'Last full check attempt: ', refresh: 'Refresh list', watches: 'Watched Plugins', noWatches: 'No plugins watched yet.',
   noAvailablePlugins: 'No unwatched plugins are installed.',
   updateAvailable: 'Update available', notificationTitle: 'Plugin update available', close: 'Close',
@@ -94,6 +99,7 @@ const en: Record<keyof typeof zh, string> = {
   releaseTimeout: 'The GitHub connection timed out. Check your network or change proxy servers and try again.',
   releaseTlsError: 'The HTTPS connection to GitHub failed. Check your proxy server or the Deck’s date and time.',
   releaseNotFound: 'No public stable release found, or the repository is unavailable.', releaseRateLimit: 'GitHub API rate limit reached. Try again later.',
+  releaseRepositoryUnavailable: 'The repository no longer exists or is not publicly accessible.',
   releaseHttpError: 'GitHub request failed', releaseTooLarge: 'The release response is too large.', releaseNoStable: 'No public stable release found.',
   multipleZips: 'Multiple ZIP assets found; could not select one.', noZip: 'The release has no uploaded Decky ZIP.',
   confirmRemove: 'Confirm removal', cancel: 'Cancel', checking: 'Checking…', checkUpdate: 'Check for updates',
@@ -124,9 +130,10 @@ export function checkProgress(pending: number, retryAt: number, autoResume: bool
   const remaining = language === 'zh' ? `剩余 ${pending} 个插件待检查` : `${pending} plugins left to check`;
   if (!retryAt) return remaining;
   const when = new Date(retryAt * 1000).toLocaleString(copy(language).locale, { dateStyle: 'short', timeStyle: 'short' });
-  if (!pending) return language === 'zh' ? `匿名额度暂不可用 · ${when} 后重试` : `Anonymous quota unavailable · Retry after ${when}`;
-  if (language === 'zh') return `${remaining} · ${when} 后${autoResume ? '自动续查' : '可手动续查'}`;
-  return `${remaining} · ${autoResume ? 'Resumes automatically' : 'Check again'} after ${when}`;
+  const limited = language === 'zh' ? 'GitHub API 额度暂不可用' : 'GitHub API rate limit reached';
+  const retry = language === 'zh' ? `${when} 后${autoResume && pending ? '自动续查' : '可重试'}`
+    : `${autoResume && pending ? 'Resumes automatically' : 'Try again'} after ${when}`;
+  return pending ? `${limited} · ${remaining} · ${retry}` : `${limited} · ${retry}`;
 }
 
 export function releaseError(code: string, httpStatus?: number, language = getLanguage()) {
@@ -137,6 +144,7 @@ export function releaseError(code: string, httpStatus?: number, language = getLa
     case 'releaseTimeout': return text.releaseTimeout;
     case 'releaseTlsError': return text.releaseTlsError;
     case 'releaseNotFound': return text.releaseNotFound;
+    case 'releaseRepositoryUnavailable': return text.releaseRepositoryUnavailable;
     case 'releaseRateLimit': return text.releaseRateLimit;
     case 'releaseHttpError': return httpStatus ? `${text.releaseHttpError} (HTTP ${httpStatus})` : text.releaseHttpError;
     case 'releaseTooLarge': return text.releaseTooLarge;
