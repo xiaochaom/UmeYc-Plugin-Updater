@@ -62,5 +62,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          git for-each-ref --format='%(contents)' "refs/tags/$GITHUB_REF_NAME" > "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
           gh release create "$GITHUB_REF_NAME" out/UmeYc-Plugin-Updater.zip out/SHA256SUMS.txt \
-            --verify-tag --title "UmeYc-Plugin-Updater $GITHUB_REF_NAME" --notes-from-tag
+            --verify-tag --title "UmeYc-Plugin-Updater $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"

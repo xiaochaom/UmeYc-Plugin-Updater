@@ -70,6 +70,9 @@ function Home() {
     return checked;
   };
   const github = state?.github;
+  const renewalMessage = github?.renewal && {
+    pending: text.githubRenewPending, retry: text.githubRenewRetry, expired: text.githubRenewExpired,
+  }[github.renewal];
   const manageGitHub = () => {
     if (github?.connected) {
       void run('settings', async () => {
@@ -124,7 +127,7 @@ function Home() {
         </div>
       </PanelSectionRow>}
       {github && <PanelSectionRow><ButtonItem layout="below" disabled={busy || (!github.available && !github.connected)}
-        description={github.connected ? text.githubSignedIn : github.available ? text.githubAnonymous : text.githubLoginUnavailable}
+        description={renewalMessage || (github.connected ? text.githubSignedIn : github.available ? text.githubAnonymous : text.githubLoginUnavailable)}
         onClick={manageGitHub}>{github.connected ? text.githubSignOut : text.githubSignIn}</ButtonItem></PanelSectionRow>}
       <PanelSectionRow><ButtonItem layout="below" disabled={!available.length || busy}
         description={state && !available.length ? text.noAvailablePlugins : undefined}

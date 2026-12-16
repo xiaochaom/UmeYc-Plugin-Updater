@@ -2,6 +2,7 @@ import asyncio
 from contextlib import suppress
 from http.client import HTTPException
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,9 @@ from downloads import https_request
 DEVICE_URL = "https://github.com/login/device"
 CLIENT_ID_FILE = "github-client-id.txt"
 TOKEN_PATTERN = re.compile(r"gho_[A-Za-z0-9]+")
+REFRESH_PATTERN = re.compile(r"ghr_[A-Za-z0-9]+")
+REFRESH_WINDOW = 300
+logger = logging.getLogger(__name__)
 CLIENT_ID_PATTERN = re.compile(r"(?:Ov[0-9]{2}[A-Za-z0-9]{16}|[0-9a-f]{20})")
 
 
@@ -59,8 +63,9 @@ class GitHubAuth:
         self.client_id = client_id
         self.session = None
         self.lock = asyncio.Lock()
+        self.refresh_failed = False
 
-    def token(self):
+    def _credentials(self):
         if not self.client_id:
             return None
         try:
@@ -69,32 +74,98 @@ class GitHubAuth:
             token = credentials.get("token")
             expires = credentials.get("expires", 0)
             if (credentials.get("client_id") == self.client_id and isinstance(token, str)
-                    and TOKEN_PATTERN.fullmatch(token) and (not expires or expires > time.time())):
-                return token
+                    and TOKEN_PATTERN.fullmatch(token) and type(expires) in (int, float) and expires >= 0):
+                return credentials
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         return None
 
-    def _store(self, token, expires_in):
+    @staticmethod
+    def _refreshable(credentials):
+        refresh = credentials.get("refresh_token")
+        expires = credentials.get("refresh_expires", 0)
+        return (isinstance(refresh, str) and bool(REFRESH_PATTERN.fullmatch(refresh))
+                and type(expires) in (int, float) and expires > time.time())
+
+    def token(self):
+        credentials = self._credentials()
+        if credentials and (not credentials.get("expires") or credentials["expires"] > time.time()):
+            return credentials["token"]
+        return None
+
+    def _save_grant(self, result, renewing=False):
+        token = result.get("access_token")
+        expires = result.get("expires_in", 0)
+        refresh = result.get("refresh_token")
+        lifetime = result.get("refresh_token_expires_in")
+        if (not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token) or result.get("scope") != ""
+                or str(result.get("token_type")).lower() != "bearer" or type(expires) is not int or expires < 0):
+            raise ValueError("Invalid GitHub authorization")
+        if renewing or refresh is not None or lifetime is not None:
+            if (not isinstance(refresh, str) or not REFRESH_PATTERN.fullmatch(refresh)
+                    or type(lifetime) is not int or lifetime <= 0 or not expires):
+                raise ValueError("Invalid GitHub renewal")
+        self._store(token, expires, refresh, lifetime)
+
+    def _store(self, token, expires_in, refresh=None, lifetime=None):
+        now = time.time()
+        credentials = {"client_id": self.client_id, "token": token, "expires": now + expires_in if expires_in else 0}
+        if refresh:
+            credentials.update(refresh_token=refresh, refresh_expires=now + lifetime)
         self.token_path.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
         with NamedTemporaryFile(dir=self.token_path.parent, mode="w", encoding="ascii", delete=False) as temp:
             temporary = Path(temp.name)
             try:
-                json.dump({"client_id": self.client_id, "token": token,
-                           "expires": time.time() + expires_in if expires_in else 0}, temp)
+                json.dump(credentials, temp)
                 temp.close()
                 temporary.replace(self.token_path)
             finally:
                 temporary.unlink(missing_ok=True)
+        self.refresh_failed = False
 
     def status(self):
-        return {"available": bool(self.client_id), "connected": bool(self.token())}
+        credentials = self._credentials()
+        status = {"available": bool(self.client_id), "connected": False}
+        if credentials:
+            current = not credentials.get("expires") or credentials["expires"] > time.time()
+            status["connected"] = current or self._refreshable(credentials)
+            if not current:
+                status["renewal"] = "pending" if status["connected"] else "expired"
+                if status["connected"] and self.refresh_failed:
+                    status["renewal"] = "retry"
+        return status
+
+    async def token_for_check(self):
+        async with self.lock:
+            credentials = self._credentials()
+            if not credentials:
+                return None
+            expires = credentials.get("expires", 0)
+            if not expires or expires > time.time() + REFRESH_WINDOW:
+                return credentials["token"]
+            if not self._refreshable(credentials):
+                return self.token()
+            try:
+                result = await asyncio.to_thread(oauth_post, "oauth/access_token", client_id=self.client_id,
+                                                 grant_type="refresh_token", refresh_token=credentials["refresh_token"])
+                if self._credentials() != credentials:
+                    return self.token()
+                if result.get("error") == "bad_refresh_token":
+                    logger.warning("GitHub rejected renewal, sign-in required")
+                    self._store(credentials["token"], -1)
+                    return None
+                self._save_grant(result, renewing=True)
+                logger.info("GitHub authorization renewed")
+            except (OSError, HTTPException, TypeError, ValueError):
+                self.refresh_failed = True
+                logger.warning("GitHub renewal failed, retrying on the next check")
+            return self.token()
 
     async def start(self):
         if not self.client_id:
             return {"status": "unavailable"}
         async with self.lock:
-            if self.token():
+            if self.status()["connected"]:
                 return {"status": "connected"}
             self.session = None
             try:
@@ -137,27 +208,37 @@ class GitHubAuth:
                 result = {"error": "request_failed"}
             if self.session is not session:
                 return {"status": "expired"}
-            token = result.get("access_token")
             error = result.get("error")
-            if error in ("authorization_pending", "slow_down"):
+            if error in ("authorization_pending", "slow_down", "request_failed"):
                 if error == "slow_down":
                     interval = result.get("interval")
                     session["interval"] = max(session["interval"] + 5, interval if type(interval) is int else 0)
-                session["next_poll"] = time.monotonic() + session["interval"]
-                return {"status": "waiting", "retry_in": session["interval"]}
+                now = time.monotonic()
+                if now >= session["expires"]:
+                    self.session = None
+                    return {"status": "expired"}
+                delay = session["interval"]
+                if error == "request_failed":
+                    delay = max(delay, min(60, session.get("retry_delay", delay) * 2))
+                    session["retry_delay"] = delay
+                else:
+                    session.pop("retry_delay", None)
+                delay = min(delay, session["expires"] - now)
+                session["next_poll"] = now + delay
+                waiting = {"status": "waiting", "retry_in": delay}
+                if error == "request_failed":
+                    waiting["retrying"] = True
+                return waiting
             self.session = None
             if error == "access_denied":
                 return {"status": "denied"}
             if error in ("expired_token", "token_expired"):
                 return {"status": "expired"}
-            expires = result.get("expires_in", 0)
-            if (not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token) or result.get("scope") != ""
-                    or str(result.get("token_type")).lower() != "bearer" or type(expires) is not int or expires < 0):
-                return {"status": "error"}
             try:
-                self._store(token, expires)
-            except OSError:
+                self._save_grant(result)
+            except (OSError, ValueError):
                 return {"status": "error"}
+            logger.info("GitHub sign-in completed")
             return {"status": "connected"}
 
     def cancel(self, session_id):
@@ -167,3 +248,5 @@ class GitHubAuth:
     def sign_out(self):
         self.session = None
         self.token_path.unlink(missing_ok=True)
+        self.refresh_failed = False
+        logger.info("GitHub signed out locally")

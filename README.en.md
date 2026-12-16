@@ -17,6 +17,8 @@ Below **Check all**, the plugin shows when a check is running, how many checks s
 
 ### Optional GitHub sign-in
 
+After upgrading from v0.1.11 or earlier, sign in once when your existing authorization expires. The updater stores the refresh token issued by GitHub locally. The next check renews access if the token has expired or has five minutes or less remaining. If renewal fails due to a network issue, check again after reconnecting. During device sign-in, keep the dialog open to retry automatically while the code is valid.
+
 Choose **Sign in to GitHub**, scan the QR code on your phone, and enter the device code displayed on the Deck. The plugin requests read-only access to public information, not private repositories, and never asks for your password on the Deck. Release checks then use your GitHub account quota. Signing out removes the local token and returns to anonymous checks. To revoke authorization on GitHub, remove the app from [Authorized OAuth Apps](https://github.com/settings/applications).
 
 You can watch up to 200 plugins. GitHub normally allows 60 anonymous requests per hour per public IP; a shared proxy can run out earlier. Manual and daily checks save their progress when quota runs out and resume with the remaining plugins once GitHub allows it. The home screen shows how many are left and when checking can resume. A manually started batch resumes while Decky is running even if daily checks are off.

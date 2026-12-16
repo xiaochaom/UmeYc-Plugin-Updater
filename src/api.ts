@@ -20,11 +20,11 @@ export type Watch = {
 };
 export type State = {
   daily: boolean; last_checked: number; installed: Installed[]; watches: Watch[];
-  github: { available: boolean; connected: boolean };
+  github: { available: boolean; connected: boolean; renewal?: 'pending' | 'retry' | 'expired' };
   check_pending: number; check_retry_at: number; check_auto_resume: boolean; checked_names?: string[];
 };
 type GitHubLoginEnd = { status: 'connected' | 'unavailable' | 'device_flow_disabled' | 'expired' | 'denied' | 'error' };
-type GitHubLoginWaiting = { status: 'waiting'; retry_in: number };
+type GitHubLoginWaiting = { status: 'waiting'; retry_in: number; retrying?: boolean };
 export type PhoneMode = 'repository' | 'zip';
 export type Candidate = {
   name: string; version: string; folder: string; root: boolean; artifact: string; sha256: string; kind: number;

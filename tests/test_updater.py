@@ -337,6 +337,76 @@ class GitHubAuthTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.path.exists())
         self.assertIsNone(self.auth.token())
 
+    async def test_device_login_renews_after_restart_and_rotates_both_tokens(self):
+        first = {**self.grant, "expires_in": 28800, "refresh_token": "ghr_first", "refresh_token_expires_in": 15897600}
+        second = {**first, "access_token": "gho_second", "refresh_token": "ghr_second"}
+        third = {**first, "access_token": "gho_third", "refresh_token": "ghr_third"}
+        with mock.patch("github_auth.time.time", return_value=1000) as clock, \
+                mock.patch("github_auth.oauth_post", side_effect=[self.device, first, second, third]) as request:
+            login = await self.auth.start()
+            self.auth.session["next_poll"] = 0
+            self.assertEqual(await self.auth.poll(login["id"]), {"status": "connected"})
+            self.assertEqual(await self.auth.token_for_check(), "gho_test")
+            clock.return_value += 9 * 3600
+            restarted = GitHubAuth(self.path, "OauthClientId")
+            self.assertEqual(restarted.status(), {"available": True, "connected": True, "renewal": "pending"})
+            self.assertEqual(await gather(restarted.token_for_check(), restarted.token_for_check()), ["gho_second"] * 2)
+            self.assertEqual(request.call_count, 3)
+            request.assert_called_with("oauth/access_token", client_id="OauthClientId", grant_type="refresh_token",
+                                       refresh_token="ghr_first")
+            clock.return_value += 28800 - 240
+            self.assertEqual(await self.auth.token_for_check(), "gho_third")
+            self.assertEqual(request.call_args.kwargs["refresh_token"], "ghr_second")
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+            self.auth.sign_out()
+            self.assertIsNone(await restarted.token_for_check())
+
+    async def test_refresh_expiry_rejection_and_legacy_sessions_require_sign_in(self):
+        with mock.patch("github_auth.time.time", return_value=1000) as clock, \
+                mock.patch("github_auth.oauth_post", return_value={"error": "bad_refresh_token"}) as request:
+            self.auth._store("gho_test", 10, "ghr_first", 20)
+            clock.return_value += 21
+            self.assertIsNone(await self.auth.token_for_check())
+            self.assertEqual(self.auth.status()["renewal"], "expired")
+            self.auth._store("gho_test", 10)
+            self.assertEqual(await self.auth.token_for_check(), "gho_test")
+            clock.return_value += 11
+            self.assertFalse(self.auth.status()["connected"])
+            request.assert_not_called()
+            self.auth._store("gho_test", 10, "ghr_first", 3600)
+            clock.return_value += 11
+            self.assertIsNone(await self.auth.token_for_check())
+            self.assertEqual(self.auth.status()["renewal"], "expired")
+            self.assertIsNone(await self.auth.token_for_check())
+            request.assert_called_once()
+
+    async def test_login_retries_with_same_device_code_after_network_recovers(self):
+        with mock.patch("github_auth.oauth_post", side_effect=[self.device, TimeoutError(), ConnectionError(),
+                                                             self.grant]) as request:
+            started = await self.auth.start()
+            for delay in (10, 20):
+                self.auth.session["next_poll"] = 0
+                self.assertEqual(await self.auth.poll(started["id"]),
+                                 {"status": "waiting", "retry_in": delay, "retrying": True})
+            self.auth.session["next_poll"] = 0
+            self.assertEqual(await self.auth.poll(started["id"]), {"status": "connected"})
+            self.assertEqual([call.kwargs["device_code"] for call in request.call_args_list[1:]],
+                             [self.device["device_code"]] * 3)
+
+    async def test_interrupted_login_stops_after_expiry_or_cancellation(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel), mock.patch("github_auth.oauth_post", side_effect=[self.device, TimeoutError()]) as request:
+                started = await self.auth.start()
+                self.auth.session["next_poll"] = 0
+                self.assertTrue((await self.auth.poll(started["id"]))["retrying"])
+                if cancel:
+                    self.auth.cancel(started["id"])
+                else:
+                    self.auth.session["expires"] = 0
+                self.assertEqual(await self.auth.poll(started["id"]), {"status": "expired"})
+                self.assertEqual(request.call_count, 2)
+                self.assertFalse(self.path.exists())
+
     async def test_unconfigured_canceled_and_overprivileged_logins_never_store_token(self):
         self.assertEqual(await GitHubAuth(self.path, "").start(), {"status": "unavailable"})
         with mock.patch("github_auth.oauth_post", side_effect=[self.device, self.device, {**self.grant, "scope": "repo"}]) as request:
@@ -608,6 +678,48 @@ class PluginTests(IsolatedAsyncioTestCase):
                 result = await backend.check_plugin("Test")
                 self.assertFalse(result["github"]["connected"])
                 self.assertEqual(request.call_args, mock.call("owner/test", "Test", rate_limit={}))
+
+    async def test_saved_login_survives_failed_checks_and_backend_restart(self):
+        backend, environment = self.make_backend(1)
+        await backend.watch("Plugin-000", "https://github.com/owner/test")
+        backend.github._store("gho_test", 0)
+        release = {"tag": "v1.1.0", "asset": asset("Test.zip")}
+        with mock.patch.dict(os.environ, environment), mock.patch(
+            "main.latest_release", side_effect=[TimeoutError(), ConnectionError(), {"error": "releaseAuthExpired"}, release]
+        ) as request:
+            for expected in ("error", "error", "error", "update"):
+                backend = Plugin()
+                self.assertTrue((await backend.state())["github"]["connected"])
+                result = await backend.check()
+                self.assertEqual(result["watches"][0]["status"], expected)
+                self.assertTrue(result["github"]["connected"])
+                self.assertEqual(request.call_args.kwargs["token"], "gho_test")
+
+    async def test_renewal_outage_preserves_login_and_resumes_despite_anonymous_limit(self):
+        backend, environment = self.make_backend(1)
+        name = "Plugin-000"
+        await backend.watch(name, "https://github.com/owner/test")
+        grant = {"access_token": "gho_renewed", "token_type": "bearer", "scope": "", "expires_in": 28800,
+                 "refresh_token": "ghr_next", "refresh_token_expires_in": 15897600}
+        release = {"tag": "v1.1.0", "asset": asset("Test.zip")}
+        with mock.patch.dict(os.environ, environment), mock.patch("main.time.time", return_value=100000) as clock, \
+                mock.patch("github_auth.oauth_post", side_effect=[TimeoutError(), grant]) as renew, \
+                mock.patch("main.latest_release", return_value=release) as fetch:
+            backend.github._store("gho_test", 28800, "ghr_first", 15897600)
+            backend._save(daily=True, anonymous_quota={"remaining": 0, "reset_at": 200000})
+            clock.return_value += 9 * 3600
+            backend = Plugin()
+            self.assertTrue(backend._scheduled_check_due())
+            failed = await backend.check_plugin(name)
+            self.assertEqual(failed["github"]["renewal"], "retry")
+            self.assertEqual(failed["check_retry_at"], 0)
+            self.assertEqual(failed["checked_names"], [])
+            fetch.assert_not_called()
+            self.assertEqual(await backend._check(True), [name])
+            self.assertEqual(fetch.call_args.kwargs["token"], "gho_renewed")
+            self.assertEqual((await backend.check())["checked_names"], [name])
+            self.assertEqual(renew.call_count, 2)
+            self.assertNotIn("ghr_", json.dumps(await backend.state()))
 
     async def test_signed_in_rate_limit_pauses_manual_single_and_scheduled_checks(self):
         backend, _ = self.make_backend(2)

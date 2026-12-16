@@ -52,8 +52,10 @@ export function GitHubLoginDialog({ closeModal, onChange }: ModalRootProps & { o
         try {
           const result = await pollGitHubLogin(id);
           if (closed) return;
-          if (result.status === 'waiting') poll(id, result.retry_in);
-          else finish(result.status);
+          if (result.status === 'waiting') {
+            setStatus(result.retrying ? 'retrying' : 'waiting');
+            poll(id, result.retry_in);
+          } else finish(result.status);
         } catch { finish('error'); }
       }, Math.ceil(delay * 1000));
     };
@@ -84,12 +86,12 @@ export function GitHubLoginDialog({ closeModal, onChange }: ModalRootProps & { o
     <DialogButton onClick={() => setAttempt(attempt + 1)}>{text.qrRegenerate}</DialogButton>}>
     {status === 'starting' && <p role="status">{text.githubLoginStarting}</p>}
     {status === 'connected' && <p role="status">{text.githubLoginConnected}</p>}
-    {status === 'waiting' && challenge && <>
+    {(status === 'waiting' || status === 'retrying') && challenge && <>
       <p>{text.githubLoginHint}</p>
       <img src={challenge.qr} alt={challenge.url} style={{ width: 144, height: 144 }} />
       <div>{challenge.url}</div>
       <strong style={{ fontSize: 24, letterSpacing: 2 }}>{challenge.code}</strong>
-      <p role="status">{text.githubLoginWaiting}</p>
+      <p role="status">{status === 'retrying' ? text.githubLoginRetrying : text.githubLoginWaiting}</p>
     </>}
   </Dialog>;
 }
@@ -312,6 +314,7 @@ export function WatchDetailsDialog({ initialItem, initialRetryAt, onChange, onEd
     void showUpdateNotifications();
     onChange(state);
     setCheckRetryAt(state.check_retry_at);
+    if (state.github.renewal === 'retry') setError(text.githubRenewRetry);
     const checked = state.watches.find((watch) => watch.name === item.name);
     if (checked) setItem(checked);
     else closeModal?.();

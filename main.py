@@ -150,6 +150,8 @@ class Plugin:
     def _check_retry_at(self, token):
         now = time.time()
         if not token:
+            if self.github.status()["connected"]:
+                return 0
             return anonymous_retry_at(self.settings["anonymous_quota"], now)
         limited_token, retry_at = self.account_retry
         return retry_at if token == limited_token and retry_at > now else 0
@@ -274,6 +276,13 @@ class Plugin:
         async with self.check_lock:
             if daily and not self._scheduled_check_due():
                 return []
+            if not self.settings["watches"] and name is None:
+                return []
+            if name is not None and name not in self.settings["watches"]:
+                raise ValueError(message("此插件已不在监听列表中", "This plugin is no longer watched."))
+            token = await self.github.token_for_check()
+            if not token and self.github.status().get("renewal") == "retry":
+                return []
             sources = self.settings["watches"]
             queue = self.settings["check_queue"]
             if name is not None:
@@ -285,7 +294,6 @@ class Plugin:
             if not sources:
                 return []
             results = {}
-            token = self.github.token()
             quota = self.settings["anonymous_quota"]
             if not token and targets:
                 if not quota or quota["reset_at"] <= time.time():
